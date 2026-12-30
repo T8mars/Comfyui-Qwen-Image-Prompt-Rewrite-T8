@@ -89,8 +89,9 @@ class RuntimeContractTests(unittest.TestCase):
         import pe_runtime
         with tempfile.TemporaryDirectory() as temp:
             with (patch.object(pe_runtime, "ROOT", Path(temp)),
-                  patch.dict(os.environ, {"QWEN_PE_LLAMA_SERVER": ""})):
-                with self.assertRaisesRegex(FileNotFoundError, "README.md#install-llama-server-windows"):
+                  patch.dict(os.environ, {"QWEN_PE_LLAMA_SERVER": "", "PATH": ""})):
+                platform = "windows" if os.name == "nt" else "linux"
+                with self.assertRaisesRegex(FileNotFoundError, "README.md#install-llama-server-" + platform):
                     LocalServer.binary()
 
     def test_parse_t2i_json_after_thinking_text(self):
@@ -119,6 +120,14 @@ class RuntimeContractTests(unittest.TestCase):
             parse_answer('{"rewritten_prompt":"x","wh_ratio":"","ratio_follow":"<image11>"}', "edit", 10)
         with self.assertRaises(ValueError):
             parse_answer('{"rewritten_prompt":"x","wh_ratio":"1:1","ratio_follow":"<image1>"}', "edit", 1)
+
+    def test_incomplete_tag_cannot_hide_behind_valid_references(self):
+        for policy in ("strict", "allow_subset"):
+            for prose in ("Use <image1> and <image2> plus <image10",
+                          "Use <image1> with <image3 and <image2>."):
+                with self.subTest(policy=policy, prose=prose), self.assertRaisesRegex(
+                        ValueError, "incomplete image reference"):
+                    validate_references({"rewritten_prompt": prose}, "edit", 2, set(), policy)
 
     def test_reference_contract(self):
         validate_references({"rewritten_prompt": "Use <image1> and <image2>."}, "edit", 2)
@@ -275,9 +284,13 @@ class RuntimeContractTests(unittest.TestCase):
                 self.assertNotIn("another.mmproj.gguf", local_models())
 
     def test_known_vision_project_cannot_pair_with_t2i_weight(self):
-        self.assertEqual(pick_mmproj(DEFAULT_EDIT, "Auto").name, DEFAULT_MMPROJ)
-        with self.assertRaises(ValueError):
-            pick_mmproj(DEFAULT_T2I, DEFAULT_MMPROJ)
+        with tempfile.TemporaryDirectory() as temp:
+            for name in (DEFAULT_EDIT, DEFAULT_T2I, DEFAULT_MMPROJ):
+                (Path(temp) / name).touch()
+            with patch.dict(os.environ, {"QWEN_PE_MODEL_DIR": temp}):
+                self.assertEqual(pick_mmproj(DEFAULT_EDIT, "Auto").name, DEFAULT_MMPROJ)
+                with self.assertRaises(ValueError):
+                    pick_mmproj(DEFAULT_T2I, DEFAULT_MMPROJ)
 
     def test_auto_vision_model_uses_the_model_directory(self):
         with tempfile.TemporaryDirectory() as temp:

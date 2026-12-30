@@ -1,0 +1,60 @@
+name: Linux runtime
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "*.py"
+      - "tests/**"
+      - "tools/download_runtime.sh"
+      - ".github/workflows/linux-runtime.yml"
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+      - name: Install CPU test dependencies
+        run: |
+          python -m pip install numpy Pillow
+          python -m pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cpu
+      - name: Test rewrite and runtime contracts
+        run: python -m unittest discover -s tests -v
+      - name: Install official Ubuntu llama-server and a small test model
+        run: |
+          bash tools/download_runtime.sh cpu
+          curl --retry 3 -fsSL -o runtime/test.gguf \
+            https://huggingface.co/ggml-org/models/resolve/499bc8821c6b12b4e53c5bffcb21ec206f212d81/tinyllamas/stories260K.gguf
+          echo '270cba1bd5109f42d03350f60406024560464db173c0e387d91f0426d3bd256d  runtime/test.gguf' | sha256sum -c -
+      - name: Check native launch, health, completion and shutdown
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          from pe_runtime import LocalServer
+
+          server = LocalServer()
+          assert server.binary() == Path("runtime/llama-b11068-linux/llama-server").resolve()
+          try:
+              server.start(Path("runtime/test.gguf"), None, 512, 0, startup_timeout=30)
+              child = server.process
+              result = server._post_completion({
+                  "model": "qwen-pe", "messages": [{"role": "user", "content": "A cat"}],
+                  "max_tokens": 3, "stream": False,
+              }, 15)
+              assert result["choices"] and result["usage"]["completion_tokens"] > 0
+              print(result["usage"])
+          finally:
+              server.stop()
+          assert child.poll() is not None
+          PY
+      - if: failure()
+        run: tail -80 runtime/server.log || true

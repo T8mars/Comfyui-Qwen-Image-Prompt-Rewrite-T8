@@ -72,6 +72,10 @@ class QwenPERewrite:
                 "default": DEFAULT_STARTUP_TIMEOUT, "min": 30, "max": 7200, "step": 30,
                 "tooltip": "模型启动等待秒数，默认 900（15 分钟）；加载较慢时可增大。"
                            " / Model startup timeout in seconds; increase for slow loading.",
+            }), "reference_policy": (["strict", "allow_subset"], {
+                "default": "strict",
+                "tooltip": "strict 要求引用全部图片。allow_subset 允许只引用部分图片，缺失编号在诊断中列出。"
+                           " / Allow a nonempty subset of valid tags and report omissions in diagnostics.",
             })},
         }
 
@@ -113,7 +117,8 @@ class QwenPERewrite:
 
     def rewrite(self, user_prompt, task, aspect_ratio, output_language, transparent_rgba,
                 t2i_model, edit_model, vision_model,
-                model_lifetime, seed, startup_timeout=DEFAULT_STARTUP_TIMEOUT, **kwargs):
+                model_lifetime, seed, startup_timeout=DEFAULT_STARTUP_TIMEOUT,
+                reference_policy="strict", **kwargs):
         if not user_prompt.strip():
             raise ValueError("Enter a text instruction; image-only requests need an explicit editing goal")
         present = sorted((int(key.split("_")[-1]), value) for key, value in kwargs.items() if value is not None)
@@ -142,7 +147,8 @@ class QwenPERewrite:
             try:
                 SERVER.start(model, mmproj, context, 99, startup_timeout=startup_timeout)
                 answer, info = SERVER.complete(actual_task, user_prompt, encoded, seed, 900,
-                                               output_language, aspect_ratio, transparent_rgba)
+                                               output_language, aspect_ratio, transparent_rgba,
+                                               reference_policy=reference_policy)
             finally:
                 if model_lifetime == "after_run":
                     SERVER.stop()
@@ -167,6 +173,9 @@ class QwenPERewrite:
             "transparent_rgba": transparent_rgba,
             "image_dimensions": dimensions,
             "image_input_ports": [f"image_{index}" for index, _ in present],
+            "reference_policy": reference_policy,
+            "missing_image_references": info.get("missing_image_references", []),
+            "repaired_image_references": info.get("repaired_image_references", []),
             "image_fingerprints": image_fingerprints,
             "model": model.name,
             "mmproj": mmproj.name if mmproj else "",

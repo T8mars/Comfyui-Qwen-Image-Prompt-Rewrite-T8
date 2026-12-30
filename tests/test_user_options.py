@@ -1,4 +1,5 @@
 import importlib.util
+import json
 import os
 from pathlib import Path
 import sys
@@ -6,6 +7,8 @@ import tempfile
 import types
 import unittest
 from unittest.mock import patch
+
+import torch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -16,7 +19,7 @@ sys.modules[spec.name] = package
 spec.loader.exec_module(package)
 from qwen_pe_test_package.pe_nodes import (ASPECT_RATIOS, QwenPECanvas, QwenPERewrite,
                                            _format_prompt, _resolved_language)
-from qwen_pe_test_package.pe_runtime import (DEFAULT_MMPROJ, DEFAULT_T2I,
+from qwen_pe_test_package.pe_runtime import (DEFAULT_EDIT, DEFAULT_MMPROJ, DEFAULT_T2I, SERVER,
                                               remove_opaque_background_sentences,
                                               normalize_transparent_margins,
                                               normalize_opaque_background_phrases,
@@ -24,6 +27,38 @@ from qwen_pe_test_package.pe_runtime import (DEFAULT_MMPROJ, DEFAULT_T2I,
 
 
 class UserOptionTests(unittest.TestCase):
+    def test_nine_repeated_inputs_report_only_references_actually_recovered(self):
+        # One empty socket and nine identical tensors still represent nine slots.
+        image = torch.zeros(1, 16, 16, 3)
+        ports = {f"image_{i}": image if i != 5 else None for i in range(1, 11)}
+
+        def response(prose):
+            answer = {"rewritten_prompt": prose, "wh_ratio": "", "ratio_follow": "<image9>"}
+            raw = "</think>\n[Final result]\n" + json.dumps(answer)
+            return {"choices": [{"message": {"content": raw}, "finish_reason": "stop"}]}
+
+        with tempfile.TemporaryDirectory() as temp:
+            for name in (DEFAULT_EDIT, DEFAULT_MMPROJ):
+                (Path(temp) / name).touch()
+            with (patch.dict(os.environ, {"QWEN_PE_MODEL_DIR": temp}),
+                  patch.dict(sys.modules, {"comfy": None, "comfy.model_management": None}),
+                  patch.object(SERVER, "start"), patch.object(SERVER, "stop"),
+                  patch.object(SERVER, "_post_completion", side_effect=[
+                      response("Combine the images."), response("Place <image1> next to <image9>.")
+                  ]) as post):
+                _, result, diagnostics = QwenPERewrite().rewrite(
+                    "Combine the images.", "auto", "auto", "auto", False, DEFAULT_T2I,
+                    DEFAULT_EDIT, "Auto", "after_run", 42, reference_policy="allow_subset", **ports)
+        self.assertEqual(post.call_count, 2)
+        self.assertEqual(result["image_input_ports"], [key for key in ports if ports[key] is not None])
+        self.assertEqual(len(result["image_fingerprints"]), 9)
+        self.assertEqual(len(set(result["image_fingerprints"])), 1)
+        self.assertEqual(result["ratio_follow"], "<image9>")
+        info = json.loads(diagnostics)
+        self.assertEqual(info["repaired_image_references"], ["<image1>", "<image9>"])
+        self.assertEqual(info["missing_image_references"], [f"<image{i}>" for i in range(2, 9)])
+        self.assertNotIn("rewritten_prompt", info)
+
     def test_dropdowns_contain_requested_choices(self):
         required = QwenPERewrite.INPUT_TYPES()["required"]
         self.assertEqual(required["aspect_ratio"][0], ASPECT_RATIOS)

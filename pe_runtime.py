@@ -6,8 +6,10 @@ import math
 import os
 from pathlib import Path
 import re
+import shutil
 import socket
 import subprocess
+import sys
 import threading
 import time
 from urllib.error import HTTPError, URLError
@@ -20,6 +22,7 @@ from torch.nn.functional import interpolate
 
 
 ROOT = Path(__file__).resolve().parent
+WINDOWS = os.name == "nt"
 # Every HTTP request in this module targets our own loopback llama-server.
 # Ignore process-wide proxy settings, which may otherwise intercept 127.0.0.1.
 LOCAL_OPENER = build_opener(ProxyHandler({}))
@@ -260,31 +263,61 @@ def prepare_images(images):
     return result, dimensions
 
 
-def parse_answer(raw, task, image_count):
-    decoder = json.JSONDecoder()
-    parsed = []
+def _unique_fields(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("model returned duplicate JSON fields")
+    return result
+
+
+def _final_object(raw):
+    """Skip presentation wrappers without extracting nested objects or drafts."""
+    decoder = json.JSONDecoder(object_pairs_hook=_unique_fields)
+    answer = None
+    saw_thinking = False
     cursor = 0
     while cursor < len(raw):
         if raw.startswith("<think>", cursor):
             end_thinking = raw.find("</think>", cursor + len("<think>"))
-            if end_thinking < 0:
+            if end_thinking < 0 or "<think>" in raw[cursor + len("<think>"):end_thinking]:
                 raise ValueError("model returned an incomplete thinking block")
+            if answer is not None:
+                raise ValueError("model returned a thinking block after the answer")
+            saw_thinking = True
             cursor = end_thinking + len("</think>")
             continue
         if raw.startswith("</think>", cursor):
-            raise ValueError("model returned an unmatched thinking block close")
-        if raw[cursor] not in "{[":
+            # Some chat templates supply the opening tag outside message.content.
+            if saw_thinking or answer is not None:
+                raise ValueError("model returned an unmatched thinking block close")
+            saw_thinking = True
+            cursor += len("</think>")
+            continue
+        if raw[cursor] == "[" and answer is None:
+            # Only a short text label such as [Final result] is a wrapper.
+            # Never search inside an array, even if its closing bracket is missing.
+            label = re.match(r"\[\s*([^\W\d_][\w ._-]{0,63})\s*\]", raw[cursor:cursor + 80])
+            if label and label[1].strip() not in {"true", "false", "null"}:
+                cursor += label.end()
+                continue
+        if raw[cursor] in "[]}":
+            raise ValueError("model returned malformed top-level JSON or an unexpected array")
+        if raw[cursor] != "{":
             cursor += 1
             continue
+        if answer is not None:
+            raise ValueError("model returned multiple top-level JSON objects")
         try:
-            candidate, end = decoder.raw_decode(raw[cursor:])
+            answer, cursor = decoder.raw_decode(raw, cursor)
         except json.JSONDecodeError as exc:
             raise ValueError("model returned malformed top-level JSON") from exc
-        parsed.append(candidate)
-        cursor += end
-    if not parsed or not isinstance(parsed[-1], dict):
+    if answer is None:
         raise ValueError("model did not return a valid final JSON object")
-    answer = parsed[-1]
+    return answer
+
+
+def parse_answer(raw, task, image_count):
+    answer = _final_object(raw)
     required = {"rewritten_prompt", "wh_ratio"} if task == "t2i" else {"rewritten_prompt", "wh_ratio", "ratio_follow"}
     if set(answer) != required:
         raise ValueError(f"wrong answer fields: got {sorted(answer)}, expected {sorted(required)}")
@@ -307,10 +340,20 @@ def parse_answer(raw, task, image_count):
     return answer
 
 
-def validate_references(answer, task, image_count, protected_literals=None):
+class MissingReferences(ValueError):
+    def __init__(self, detail, missing):
+        super().__init__(f"{detail}; missing {missing}")
+        self.missing = missing
+
+
+def validate_references(answer, task, image_count, protected_literals=None, reference_policy="strict"):
+    if reference_policy not in ("strict", "allow_subset"):
+        raise ValueError("reference_policy must be strict or allow_subset")
     prose = strip_quoted_literals(answer["rewritten_prompt"], protected_literals)
     # Match malformed case/spacing variants too, then require exact canonical
     # tags below. Otherwise <IMAGE2> can bypass the image-count contract.
+    if re.search(r"<\s*image(?=[\d\s]|$)[^<>]*(?:<|$)", prose, flags=re.IGNORECASE):
+        raise ValueError("incomplete image reference in rewritten_prompt")
     references = set(re.findall(r"<\s*image[^>]*>", prose, flags=re.IGNORECASE))
     expected = {f"<image{i}>" for i in range(1, image_count + 1)} if image_count >= 2 else set()
     if references != expected and not (image_count == 1 and references == {"<image1>"}):
@@ -319,7 +362,13 @@ def validate_references(answer, task, image_count, protected_literals=None):
                   f"expected {allowed} for {task} with {image_count} input image(s)")
         if "<image>" in references:
             detail += "; <image> is an invalid unnumbered placeholder"
+        if task == "edit" and image_count >= 2 and references < expected:
+            missing = [f"<image{i}>" for i in range(1, image_count + 1) if f"<image{i}>" not in references]
+            if reference_policy == "allow_subset" and references:
+                return missing
+            raise MissingReferences(detail, missing)
         raise ValueError(detail)
+    return []
 
 
 def normalize_single_image_references(prompt):
@@ -487,28 +536,34 @@ class LocalServer:
 
     @staticmethod
     def binary():
+        name = "llama-server.exe" if WINDOWS else "llama-server"
+        instructions = ("https://github.com/T8mars/Comfyui-Qwen-Image-Prompt-Rewrite-T8/"
+                        "blob/main/README.md#install-llama-server-" + ("windows" if WINDOWS else "linux"))
         configured = os.environ.get("QWEN_PE_LLAMA_SERVER")
         if configured:
-            path = Path(configured)
-            if path.is_file():
-                return path
-            raise FileNotFoundError(
-                f"QWEN_PE_LLAMA_SERVER points to a missing executable: {path}. "
-                "See https://github.com/T8mars/Comfyui-Qwen-Image-Prompt-Rewrite-T8/"
-                "blob/main/README.md#install-llama-server-windows")
-        matches = list((ROOT / "runtime").rglob("llama-server.exe"))
-        if not matches:
-            raise FileNotFoundError(
-                "llama-server.exe is missing. Install the two official llama.cpp Windows ZIPs "
-                "into this node's runtime/llama-b11068/ directory, or set "
-                "QWEN_PE_LLAMA_SERVER to its full path. Instructions: "
-                "https://github.com/T8mars/Comfyui-Qwen-Image-Prompt-Rewrite-T8/"
-                "blob/main/README.md#install-llama-server-windows")
-        if len(matches) != 1:
-            raise RuntimeError(
-                "Multiple llama-server.exe files found under runtime/. Set "
-                "QWEN_PE_LLAMA_SERVER to the one you want to use.")
-        return matches[0]
+            path = Path(configured).expanduser().absolute()
+            if not path.is_file():
+                raise FileNotFoundError(
+                    f"QWEN_PE_LLAMA_SERVER points to a missing executable: {path}. See {instructions}")
+        else:
+            matches = [p for p in (ROOT / "runtime").rglob(name) if p.is_file()]
+            if len(matches) > 1:
+                raise RuntimeError(f"Multiple {name} files found under runtime/. Set "
+                                   "QWEN_PE_LLAMA_SERVER to the one you want to use.")
+            if matches:
+                path = matches[0]
+            elif not WINDOWS and (found := shutil.which(name)):
+                path = Path(found).absolute()
+            else:
+                raise FileNotFoundError(
+                    f"{name} is missing. Install the native llama.cpp server under runtime/ "
+                    f"or set QWEN_PE_LLAMA_SERVER to its full path. See {instructions}")
+        if not WINDOWS:
+            if path.suffix.lower() == ".exe":
+                raise ValueError(f"Expected a native llama-server, got {path}. See {instructions}")
+            if not os.access(path, os.X_OK):
+                raise PermissionError(f"{path} is not executable. Check chmod +x and mount permissions.")
+        return path
 
     def stop(self):
         with self.lock:
@@ -548,17 +603,25 @@ class LocalServer:
             with socket.socket() as sock:
                 sock.bind(("127.0.0.1", 0))
                 port = sock.getsockname()[1]
-            command = [str(self.binary()), "-m", str(model), "--host", "127.0.0.1", "--port", str(port),
+            binary = self.binary()
+            command = [str(binary), "-m", str(model), "--host", "127.0.0.1", "--port", str(port),
                        "-c", str(context), "-ngl", str(gpu_layers), "--jinja", "--reasoning-format", "none",
                        "--parallel", "1", "--alias", "qwen-pe"]
             if mmproj:
                 command += ["--mmproj", str(mmproj), "--image-min-tokens", "1024"]
+            env = None
+            if sys.platform.startswith("linux") and any(binary.parent.glob("libllama.so*")):
+                # The official Ubuntu archives ship shared libraries beside the executable.
+                env = os.environ.copy()
+                env["LD_LIBRARY_PATH"] = os.pathsep.join(filter(None, (
+                    str(binary.parent), env.get("LD_LIBRARY_PATH"))))
             log_path = ROOT / "runtime" / "server.log"
             log_path.parent.mkdir(parents=True, exist_ok=True)
             self.log = log_path.open("ab")
             flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
             try:
-                self.process = subprocess.Popen(command, stdout=self.log, stderr=subprocess.STDOUT, creationflags=flags)
+                self.process = subprocess.Popen(command, stdout=self.log, stderr=subprocess.STDOUT,
+                                                creationflags=flags, env=env)
                 self.profile = profile
                 self.port = port
                 try:
@@ -599,7 +662,8 @@ class LocalServer:
                 raise
 
     def complete(self, task, prompt, images, seed, timeout,
-                 output_language="auto", aspect_ratio="auto", transparent_rgba=False):
+                 output_language="auto", aspect_ratio="auto", transparent_rgba=False,
+                 reference_policy="strict"):
         with self.lock:
             exact_literals = set(quoted_literals(prompt))
             if task == "edit":
@@ -616,7 +680,9 @@ class LocalServer:
                                   "describe only the finished image.")
             elif len(images) >= 2:
                 tags = "、".join(f"<image{i}>" for i in range(1, len(images) + 1))
-                reference_rule = (f"The rewritten_prompt must explicitly use every image tag "
+                reference_rule = (f"There are {len(images)} input slots, in order. Even identical "
+                                  "images have separate slot numbers. State each one's role. "
+                                  "The rewritten_prompt must explicitly use every image tag "
                                   f"from {tags}, each for its matching input image; omit none. "
                                   "Do not use the unnumbered <image> tag.")
             else:
@@ -665,7 +731,21 @@ class LocalServer:
             }
             first_error = None
             truncation_retry = False
+            repair_tags = []
             for attempt in range(2):
+                if attempt:
+                    # Keep the first generation unchanged. Constrain only the
+                    # retry, with thinking disabled as for translation.
+                    fields = {"rewritten_prompt": {"type": "string", "minLength": 1},
+                              "wh_ratio": {"type": "string"}}
+                    if task == "edit":
+                        fields["ratio_follow"] = {"enum": [""] + [
+                            f"<image{i}>" for i in range(1, len(images) + 1)]}
+                    payload["chat_template_kwargs"] = {"enable_thinking": False}
+                    payload["reasoning_format"] = "auto"
+                    payload["response_format"] = {"type": "json_object", "schema": {
+                        "type": "object", "properties": fields, "required": list(fields),
+                        "additionalProperties": False}}
                 result = self._post_completion(payload, timeout)
                 choice = result["choices"][0]
                 if choice.get("finish_reason") == "length":
@@ -685,7 +765,6 @@ class LocalServer:
                         raise ValueError(error + suffix)
                     first_error = error
                     truncation_retry = True
-                    payload["chat_template_kwargs"] = {"enable_thinking": False}
                     payload["messages"][0]["content"] = (
                         system + "\n\nThe previous response was truncated. Return only the final "
                         "JSON object with the required fields; do not include reasoning or commentary.")
@@ -712,7 +791,7 @@ class LocalServer:
                     else:
                         normalized_background_phrases = 0
                         normalized_margin_phrases = 0
-                    validate_references(answer, task, len(images), answer_literals)
+                    missing = validate_references(answer, task, len(images), answer_literals, reference_policy)
                     translation_fallback = False
                     translation_usage = None
                     try:
@@ -744,7 +823,9 @@ class LocalServer:
                                     translated, normalized_more = (
                                         normalize_transparent_margins(translated, answer_literals))
                                 candidate = {**answer, "rewritten_prompt": translated}
-                                validate_references(candidate, task, len(images), answer_literals)
+                                if validate_references(candidate, task, len(images), answer_literals,
+                                                       reference_policy) != missing:
+                                    raise ValueError("translation changed the set of image references")
                                 validate_language(candidate, output_language, answer_literals)
                                 validate_mode(candidate, aspect_ratio, transparent_rgba, answer_literals)
                             except ValueError as exc:
@@ -762,6 +843,8 @@ class LocalServer:
                     return answer, {"finish_reason": choice.get("finish_reason"),
                                     "usage": result.get("usage", {}),
                                     "format_retries": attempt, "first_format_error": first_error,
+                                    "repaired_image_references": [tag for tag in repair_tags if tag not in missing],
+                                    "missing_image_references": missing,
                                     "truncation_retry": truncation_retry,
                                     "normalized_single_image_tags": normalized_single_image_tags,
                                     "removed_background_sentences": removed_background_sentences,
@@ -771,15 +854,29 @@ class LocalServer:
                                     "translation_usage": translation_usage}
                 except ValueError as exc:
                     if attempt:
-                        raise ValueError(f"model failed format validation after one retry: {exc}") from exc
+                        raise ValueError(f"model failed format validation after one retry: {exc} "
+                                         f"(first error: {first_error}, finish_reason={choice.get('finish_reason')}, "
+                                         f"response_chars={len(raw)}, usage={result.get('usage', {})})") from exc
                     first_error = str(exc)
-                    system += ("\n\nThe previous output failed validation: " + first_error +
-                               ". Retry the same user request and satisfy all JSON, language, "
-                               "aspect-ratio, and image-reference constraints. " +
-                               reference_rule + " Return only the final JSON object, "
-                               "without reasoning or commentary.")
-                    payload["messages"][0]["content"] = system
-                    payload["chat_template_kwargs"] = {"enable_thinking": False}
+                    if isinstance(exc, MissingReferences):
+                        repair_tags = exc.missing
+                        # Keep the original multimodal input and edit the draft in
+                        # context. Never append bare tags or guess roles in Python.
+                        payload["messages"].extend([
+                            {"role": "assistant", "content": json.dumps(answer, ensure_ascii=False)},
+                            {"role": "user", "content": (
+                                "Correct the previous JSON. Integrate the missing references "
+                                + ", ".join(repair_tags) +
+                                " into rewritten_prompt, stating what to use or preserve from each "
+                                "based on the original request and images. Keep the existing references, "
+                                "quoted lettering, language and canvas settings. Return the full JSON only.")}])
+                    else:
+                        payload["messages"][0]["content"] = (
+                            system + "\n\nThe previous output failed validation: " + first_error +
+                            ". Retry the same user request and satisfy all JSON, language, "
+                            "aspect-ratio, and image-reference constraints. " +
+                            reference_rule + " Return only the final JSON object, "
+                            "without reasoning or commentary.")
             raise AssertionError("unreachable")
 
     def _translate_prose(self, prose, output_language, seed, timeout,
@@ -840,12 +937,9 @@ class LocalServer:
         if choice.get("finish_reason") == "length":
             raise ValueError("translation fallback was truncated")
         raw = choice["message"].get("content") or ""
-        raw = re.sub(r"^\s*<think>[\s\S]*?</think>\s*", "", raw).strip()
-        if raw.startswith("```json\n") and raw.endswith("```"):
-            raw = raw[8:-3].strip()
         try:
-            response = json.loads(raw)
-        except json.JSONDecodeError as exc:
+            response = _final_object(raw)
+        except ValueError as exc:
             raise ValueError("translation fallback did not return a translated_prose JSON object") from exc
         if (not isinstance(response, dict) or set(response) != {"translated_prose"}
                 or not isinstance(response["translated_prose"], str)):
