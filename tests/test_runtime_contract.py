@@ -94,6 +94,40 @@ class RuntimeContractTests(unittest.TestCase):
                 with self.assertRaisesRegex(FileNotFoundError, "README.md#install-llama-server-" + platform):
                     LocalServer.binary()
 
+    def test_native_server_discovery_and_override_precedence(self):
+        import pe_runtime
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            bundled = root / "runtime" / "native build" / "llama-server"
+            bundled.parent.mkdir(parents=True)
+            external = root / "llama-server"
+            external.touch()
+            external.chmod(0o755)
+            windows_bin = bundled.with_suffix(".exe")
+            windows_bin.touch()
+            with (patch.object(pe_runtime, "ROOT", root), patch.object(pe_runtime, "WINDOWS", False),
+                  patch.dict(os.environ, {"QWEN_PE_LLAMA_SERVER": ""}),
+                  patch.object(pe_runtime.shutil, "which", return_value=str(external)) as which):
+                self.assertEqual(LocalServer.binary(), external)
+                which.assert_called_once_with("llama-server")
+                bundled.touch()
+                bundled.chmod(0o755)
+                self.assertEqual(LocalServer.binary(), bundled)
+                (root / "runtime" / "llama-server").touch()
+                with self.assertRaisesRegex(RuntimeError, "Multiple llama-server"):
+                    LocalServer.binary()
+                os.environ["QWEN_PE_LLAMA_SERVER"] = str(external)
+                self.assertEqual(LocalServer.binary(), external)
+                with patch.object(pe_runtime.os, "access", return_value=False):
+                    with self.assertRaisesRegex(PermissionError, "chmod"):
+                        LocalServer.binary()
+                os.environ["QWEN_PE_LLAMA_SERVER"] = str(windows_bin)
+                with self.assertRaisesRegex(ValueError, "native llama-server"):
+                    LocalServer.binary()
+                os.environ["QWEN_PE_LLAMA_SERVER"] = str(root / "missing")
+                with self.assertRaisesRegex(FileNotFoundError, "QWEN_PE_LLAMA_SERVER"):
+                    LocalServer.binary()
+
     def test_parse_t2i_json_after_thinking_text(self):
         raw = '<think>the example {"wrong": 1} is invalid</think>\n{"rewritten_prompt":"a blue dog", "wh_ratio":"3:2"}'
         self.assertEqual(parse_answer(raw, "t2i", 0)["wh_ratio"], "3:2")

@@ -6,7 +6,7 @@ A local prompt rewriting node for ComfyUI. Give it text alone, or text plus 1–
 
 > **What the models do:** The GGUF files in this project **rewrite prompts**. To generate images, your ComfyUI workflow also needs a Qwen Image 2.1 diffusion model, text encoder, and VAE. Those are separate downloads.
 
-> **Before the first run, install two separate components:** at least one PE GGUF model set and the llama.cpp `llama-server.exe` runtime. ComfyUI Manager / Registry installs the node code **without the GGUF files or EXE**. For a missing EXE, follow the [Windows instructions below](#install-llama-server-windows).
+> **Before the first run**, install a PE GGUF model set and the llama.cpp server for [Windows](#install-llama-server-windows) or [Linux](#install-llama-server-linux). ComfyUI Manager / Registry supplies the node code only. Linux uses a native `llama-server` without Wine or a Windows EXE.
 
 [GGUF model mirror](https://huggingface.co/t8star/qwen-image-2.1-comfy) · [ComfyUI Registry page](https://registry.comfy.org/zh/publishers/t8star/nodes/qwen-image-prompt-rewrite-t8) · [Example workflows](workflows/) · [Report an issue](https://github.com/T8mars/Comfyui-Qwen-Image-Prompt-Rewrite-T8/issues/new)
 
@@ -39,7 +39,7 @@ A local prompt rewriting node for ComfyUI. Give it text alone, or text plus 1–
 
    The source repository does not provide a Q4 vision component, so this project uses the BF16 file. You may also use `ComfyUI/models/llm/qwenimage-pe/` or set `QWEN_PE_MODEL_DIR` to a custom model directory. Model weights are not bundled with the GitHub source or Registry package.
 
-3. Install `llama-server.exe` using the next section. ComfyUI's Python environment must contain `torch`, `numpy`, and `Pillow`.
+3. Install the native `llama-server` for your platform as described below. ComfyUI's Python environment must contain `torch`, `numpy`, and `Pillow`.
 
 After restarting ComfyUI, find the nodes under **Qwen Image 2.1 / Prompt Rewrite**. Registry availability may change; use the repository installation steps above if the node is not offered in Manager.
 
@@ -66,7 +66,28 @@ Do not leave the executable inside a ZIP, put it in the GGUF model directory, or
 powershell -ExecutionPolicy Bypass -File .\tools\download_runtime.ps1
 ```
 
-Check the installation from that directory with `Test-Path .\runtime\llama-b11068\llama-server.exe`; it should return `True`. Restart ComfyUI. If you keep the runtime elsewhere, set `QWEN_PE_LLAMA_SERVER` to the **full path** of its executable before restarting. On Linux/macOS, select the appropriate binary from the [official release](https://github.com/ggml-org/llama.cpp/releases/tag/b11068) and set this environment variable.
+Check the installation from that directory with `Test-Path .\runtime\llama-b11068\llama-server.exe`. It should return `True`. If you keep the runtime elsewhere, set `QWEN_PE_LLAMA_SERVER` to the **full path** of its executable. Restart ComfyUI.
+
+## Install llama-server (Linux)
+
+On **Ubuntu x86-64**, run one of these commands from the node directory. The installer uses Bash, curl, tar and sha256sum to fetch the [official b11068 build](https://github.com/ggml-org/llama.cpp/releases/tag/b11068), verify its SHA256, check the executable version and install it under `runtime/llama-b11068-linux/`. Restart ComfyUI afterwards.
+
+```bash
+# NVIDIA with a driver compatible with CUDA 12.8
+bash tools/download_runtime.sh cuda12.8
+
+# Alternatively, use the slower CPU build
+bash tools/download_runtime.sh cpu
+```
+
+**Existing installations, other Linux distributions and macOS** can skip the script. The node checks `QWEN_PE_LLAMA_SERVER` first, then looks for a single `llama-server` under the node's `runtime/`, then searches the ComfyUI process's `PATH`. Use a [native release](https://github.com/ggml-org/llama.cpp/releases/tag/b11068) or [build from source](https://github.com/ggml-org/llama.cpp/blob/b11068/docs/build.md). To select a specific build, set its path in the shell that starts ComfyUI.
+
+```bash
+export QWEN_PE_LLAMA_SERVER="/opt/llama.cpp/build/bin/llama-server"
+"$QWEN_PE_LLAMA_SERVER" --version
+```
+
+Keep the shared libraries beside the executable and check its execute permissions. For a service or container, configure the path inside that environment. If you have multiple builds, use the environment variable to select one. Move the old installation outside `runtime/` before switching installer variants. The node starts and stops the server for you.
 
 ## Using the nodes
 
@@ -87,7 +108,9 @@ Enter your instruction in `user_prompt` and choose the following options in **PE
 - `model_lifetime`: `after_run` unloads after success or failure. `keep_loaded` speeds up repeated calls; use **PE Unload T8** when finished.
 - `startup_timeout`: Model startup wait in seconds, default `900` (15 minutes), range `30–7200`. Use `1800` (30 minutes) for slow disks or lower-spec machines. This controls loading time only. Older workflows that omit it also use the new 900-second default.
 
-Each `image_1` through `image_10` input accepts one IMAGE, not a batch. Inputs returning `None` are skipped; remaining images are numbered in port order. For example, if `image_1` has an image, `image_2` is `None`, and `image_9` has an image, their prompt references are `<image1>` and `<image2>`. `PE_RESULT.image_input_ports` records the original ports. A single-image rewrite may describe the image naturally or use `<image1>`; a multi-image rewrite must include every tag from `<image1>` through `<imageN>`. If you connect the output to `TextEncodeQwenImage21`, give that node the same images in the same order.
+- **Multi-image references** use `reference_policy=strict` by default, including in existing workflows. When the model omits a tag, it gets one chance to revise the draft using the original images and the list of missing tags. Choose `allow_subset` if the prompt may refer to just some of the images. It accepts at least one valid tag. Both modes reject malformed and out-of-range tags. Check `repaired_image_references` and `missing_image_references` in `diagnostics` to see which tags were recovered or omitted.
+
+Each `image_1` through `image_10` input accepts one IMAGE. Inputs returning `None` are skipped. Repeated images count separately in port order. For example, if `image_1` has an image, `image_2` is `None`, and `image_9` has an image, their prompt references are `<image1>` and `<image2>`. `PE_RESULT.image_input_ports` records the original ports. A single-image rewrite may describe the image naturally or use `<image1>`. A multi-image rewrite requires every tag by default. If you connect the output to `TextEncodeQwenImage21`, give that node the same images in the same order.
 
 The output language controls descriptions of the scene, actions, and style; it does not automatically translate lettering inside the image. Since 1.0.15, code saves exact titles, signs, labels, and `<imageN>` references and replaces them with protected placeholders. llama.cpp JSON constraints fix the count and order of those placeholders during translation; code then restores the original text, quotation marks, and reference tags. Ordinary descriptive phrases quoted by the model itself are still translated. `auto` skips language translation fallback.
 
@@ -114,7 +137,8 @@ The directory also has Heretic text-to-image, Chinese and English transparency, 
 | `llama-server did not become healthy within 180 seconds` while the log still shows loading | Update to version 1.0.14 or later for the 900-second default; set `startup_timeout` to `1800` if loading is still slow. The console reports progress every 30 seconds. Check the node's `runtime/server.log`; resolve errors such as insufficient VRAM or missing DLLs first. Use `keep_loaded` to avoid loading again for each call. |
 | Editing reports a missing mmproj | Put the matching I2I main model and vision file together, or choose the matching `vision_model`. |
 | `model response reached the generation or context limit` | The node retries once without thinking. If it still fails, inspect the token counts in the error, use fewer images, or shorten the instruction. Multi-image jobs use more VRAM. |
-| `model failed format validation` | Both attempts failed a JSON, ratio, language, or image-reference check. Read the error details. After a successful run, `diagnostics` can confirm the task and input-port mapping. |
+| `malformed top-level JSON` or `unmatched thinking block close` | Since 1.0.16, the parser accepts a leading `[Final result]`, a standalone leading `</think>` and Markdown fences around one valid JSON object. Multiple answers, duplicate fields, unfinished thinking blocks and broken JSON still trigger a retry. |
+| `model failed format validation` | Check the first and second errors. For missing references, check which input ports actually contain images and describe each image's role in your instruction. Choose `allow_subset` only if the edit can omit some references. |
 | `llama-server did not become healthy` although the log shows it listening | Update to version 1.0.11 or later; local health checks and inference bypass `HTTP_PROXY`/`HTTPS_PROXY`. On older versions, `NO_PROXY=127.0.0.1,localhost` is a temporary workaround. |
 | Chinese output reports `Chinese descriptive prose contains English words` | Update to version 1.0.11 or later; translation fallback now retries with feedback about the remaining English words. If it still fails, inspect the reported words and `diagnostics`. |
 | Chinese output fails language validation on an English title or sign in an input image | Update to version 1.0.13 or later; visible image text can remain verbatim while the surrounding description stays Chinese. |
